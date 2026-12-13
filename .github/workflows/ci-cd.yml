@@ -1,0 +1,322 @@
+# Конвеєр CI/CD сервісу бронювання переговорних кімнат (Go + Docker).
+# lint -> test -> build (Docker-образ) -> scan -> staging (розгортання Docker Compose,
+# smoke-тести, Prometheus, вимірювання) -> release (теги) -> production (self-hosted runner).
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GO_VERSION_FILE: go.mod
+
+jobs:
+  lint:
+    name: lint (Go, Dockerfile, configs)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: go vet
+        run: go vet ./...
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@2024.1.1 ./...
+      - name: hadolint (Dockerfile)
+        run: docker run --rm -i hadolint/hadolint:v2.12.0 < Dockerfile
+      - name: shellcheck (deploy scripts)
+        run: shellcheck deploy/*.sh
+      - name: promtool (Prometheus config and alert rules)
+        run: >
+          docker run --rm -v "$PWD/deploy/prometheus:/p:ro" --entrypoint promtool
+          prom/prometheus:v3.5.0 check config /p/prometheus.yml
+      - name: docker compose config
+        run: docker compose -f deploy/compose.yaml config -q
+
+  test:
+    name: test (unit + integration with PostgreSQL)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      checks: write
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: roombook
+          POSTGRES_USER: roombook
+          POSTGRES_PASSWORD: roombook
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U roombook" --health-interval 3s --health-retries 20
+    env:
+      DATABASE_URL: postgres://roombook:roombook@localhost:5432/roombook?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: go test (race detector, coverage, integration tag)
+        run: |
+          go test -race -tags integration -count=1 -coverpkg=./internal/... \
+            -coverprofile=coverage.out -json ./... > test.json || status=$?
+          go run github.com/jstemmer/go-junit-report/v2@v2.1.0 -parser gojson -in test.json -out junit.xml
+          total=$(go tool cover -func=coverage.out | awk '/^total:/ {print $3}')
+          echo "COVERAGE=$total" >> "$GITHUB_ENV"
+          echo "### Покриття коду тестами: $total" >> "$GITHUB_STEP_SUMMARY"
+          exit ${status:-0}
+      - name: test report
+        if: always()
+        uses: dorny/test-reporter@v1
+        with:
+          name: Go tests
+          path: junit.xml
+          reporter: java-junit
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: |
+            junit.xml
+            coverage.out
+
+  build:
+    name: build Docker image
+    needs: [lint, test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      image: ${{ steps.meta.outputs.image }}
+      short: ${{ steps.meta.outputs.short }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: image name and version
+        id: meta
+        run: |
+          short=${GITHUB_SHA::7}
+          version=$(cat VERSION)
+          [[ "$GITHUB_REF" == refs/tags/v* ]] && version=${GITHUB_REF_NAME#v}
+          {
+            echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
+            echo "tag=sha-$short"
+            echo "short=$short"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: docker build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            COMMIT=${{ steps.meta.outputs.short }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: image size
+        run: |
+          docker image ls "${{ steps.meta.outputs.image }}"
+          size=$(docker image inspect "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}" --format '{{.Size}}')
+          echo "### Розмір образу: $((size / 1024 / 1024)) МБ" >> "$GITHUB_STEP_SUMMARY"
+      - name: save image for the next jobs
+        run: docker save "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}" -o image.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: image.tar
+          retention-days: 7
+      - name: push to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          img=${{ steps.meta.outputs.image }}
+          docker push "$img:${{ steps.meta.outputs.tag }}"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            docker tag "$img:${{ steps.meta.outputs.tag }}" "$img:latest" && docker push "$img:latest"
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            docker tag "$img:${{ steps.meta.outputs.tag }}" "$img:${{ steps.meta.outputs.version }}"
+            docker push "$img:${{ steps.meta.outputs.version }}"
+          fi
+
+  scan:
+    name: scan image (Trivy)
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+      - name: trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          input: image.tar
+          severity: CRITICAL,HIGH
+          format: table
+          exit-code: "0"
+
+  staging:
+    name: deploy to staging (Docker Compose)
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: staging
+    env:
+      APP_IMAGE: ${{ needs.build.outputs.image }}
+      APP_ENV: staging
+      PULL: "0"
+    defaults:
+      run:
+        working-directory: deploy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+          path: deploy
+      - name: load image
+        run: docker load -i image.tar && rm image.tar
+      - name: deploy
+        run: ./deploy.sh "${{ needs.build.outputs.tag }}"
+      - name: seed demo data
+        run: ./seed.sh
+      - name: smoke test
+        run: ./smoke.sh http://127.0.0.1:8080 "${{ needs.build.outputs.short }}"
+      - name: Prometheus check
+        run: ./prom_check.sh "${{ needs.build.outputs.short }}"
+      - name: redeploy under load (availability measurement)
+        run: |
+          docker tag "$APP_IMAGE:${{ needs.build.outputs.tag }}" "$APP_IMAGE:${{ needs.build.outputs.tag }}-r2"
+          ./measure.sh http://127.0.0.1:8080/healthz 40 redeploy & m=$!
+          sleep 5
+          ./deploy.sh "${{ needs.build.outputs.tag }}-r2"
+          wait $m
+      - name: broken release is rejected and rolled back
+        run: |
+          printf 'FROM %s\nENTRYPOINT ["/roombook", "-version"]\n' "$APP_IMAGE:${{ needs.build.outputs.tag }}" \
+            | docker build -t "$APP_IMAGE:broken" -
+          ./measure.sh http://127.0.0.1:8080/healthz 90 broken & m=$!
+          sleep 3
+          if ./deploy.sh broken; then echo "broken release must not be deployed"; exit 1; fi
+          wait $m
+          curl -fsS http://127.0.0.1:8080/version | grep -q '"commit":"${{ needs.build.outputs.short }}"'
+          echo "rolled back to $(cat .deployed_tag)"
+      - name: alert test (stop the service)
+        run: |
+          t0=$(date +%s)
+          docker compose stop app
+          for _ in $(seq 1 60); do
+            state=$(curl -fsS http://127.0.0.1:9090/api/v1/alerts \
+              | jq -r '[.data.alerts[] | select(.labels.alertname=="RoombookDown")][0].state // "none"')
+            [[ "$state" == "firing" ]] && break
+            sleep 1
+          done
+          echo "alert=$state after $(( $(date +%s) - t0 )) s" | tee alert.txt
+          mkdir -p shots
+          docker run --rm --network host -v "$PWD/shots:/shots" mcr.microsoft.com/playwright:v1.49.1-noble \
+            npx -y playwright@1.49.1 screenshot --viewport-size=1400,700 --wait-for-timeout=4000 \
+            "http://127.0.0.1:9090/alerts" /shots/prometheus-alerts.png
+          docker compose start app
+          ./prom_check.sh
+      - name: traffic for dashboards
+        run: |
+          for _ in $(seq 1 300); do
+            curl -s -o /dev/null http://127.0.0.1:8080/api/rooms
+            curl -s -o /dev/null "http://127.0.0.1:8080/api/bookings?date=$(date -u -d tomorrow +%F)"
+            curl -s -o /dev/null http://127.0.0.1:8080/api/rooms/999
+            sleep 0.1
+          done
+      - name: screenshots (Grafana, web UI)
+        run: |
+          day=$(date -u -d tomorrow +%F)
+          shot() { docker run --rm --network host -v "$PWD/shots:/shots" mcr.microsoft.com/playwright:v1.49.1-noble \
+            npx -y playwright@1.49.1 screenshot --timezone=Europe/Kyiv --viewport-size=1600,900 --wait-for-timeout=8000 "$1" "/shots/$2"; }
+          shot "http://127.0.0.1:3000/d/roombook/?orgId=1&kiosk&theme=light&from=now-10m&to=now" grafana.png
+          shot "http://127.0.0.1:8080/?date=$day" web-ui.png
+      - name: summary
+        if: always()
+        run: |
+          {
+            echo "### Staging: результати вимірювань"
+            echo "| Сценарій | Результат |"
+            echo "|---|---|"
+            echo "| Повторне розгортання під навантаженням | $(cat redeploy.txt 2>/dev/null) |"
+            echo "| Розгортання непрацездатного релізу | $(cat broken.txt 2>/dev/null) |"
+            echo "| Алерт RoombookDown | $(cat alert.txt 2>/dev/null) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: logs
+        if: always()
+        run: docker compose logs --no-color > compose.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: staging-evidence
+          path: |
+            deploy/shots/
+            deploy/*.csv
+            deploy/*.txt
+            deploy/compose.log
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, staging]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: create release with deployment bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar czf roombook-deploy-${GITHUB_REF_NAME}.tar.gz deploy
+          gh release create "$GITHUB_REF_NAME" roombook-deploy-${GITHUB_REF_NAME}.tar.gz \
+            --title "roombook $GITHUB_REF_NAME" \
+            --notes "Образ: ${{ needs.build.outputs.image }}:${GITHUB_REF_NAME#v}. Розгортання: tar xzf roombook-deploy-${GITHUB_REF_NAME}.tar.gz && cd deploy && ./deploy.sh ${GITHUB_REF_NAME#v}"
+
+  production:
+    name: deploy to production (self-hosted)
+    # Виконується лише після реєстрації self-hosted runner-а з мітками docker і змінної PRODUCTION_RUNNER=true.
+    if: vars.PRODUCTION_RUNNER == 'true' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    needs: [build, staging]
+    runs-on: [self-hosted, linux, docker]
+    permissions:
+      contents: read
+      packages: read
+    environment:
+      name: production
+      url: http://localhost:8080
+    env:
+      APP_IMAGE: ${{ needs.build.outputs.image }}
+      APP_ENV: production
+    defaults:
+      run:
+        working-directory: deploy
+    steps:
+      - uses: actions/checkout@v4
+      - name: login to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: deploy
+        run: ./deploy.sh "${{ needs.build.outputs.tag }}"
+      - name: smoke test (read-only)
+        run: ./smoke.sh http://127.0.0.1:8080 "${{ needs.build.outputs.short }}" --read-only
+      - name: Prometheus check
+        run: ./prom_check.sh "${{ needs.build.outputs.short }}"

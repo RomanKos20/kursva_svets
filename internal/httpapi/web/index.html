@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Бронювання переговорних</title>
+<style>
+  :root { --bg:#f3f5f8; --card:#fff; --ink:#1c2330; --muted:#5f6b7a; --line:#dde3ea; --brand:#0b6e99; --busy:#e8f1f8; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:"Segoe UI",Roboto,Arial,sans-serif; background:var(--bg); color:var(--ink); }
+  header { background:#12344d; color:#fff; padding:14px 24px; display:flex; justify-content:space-between; align-items:center; }
+  header h1 { margin:0; font-size:20px; }
+  header span { opacity:.8; font-size:13px; }
+  main { max-width:1100px; margin:20px auto; padding:0 16px; display:grid; grid-template-columns:320px 1fr; gap:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px; }
+  h2 { font-size:16px; margin:0 0 12px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:8px 0 4px; }
+  input, select { width:100%; min-width:0; padding:8px; border:1px solid var(--line); border-radius:6px; font-size:14px; }
+  button { margin-top:12px; width:100%; padding:9px; border:0; border-radius:6px; background:var(--brand); color:#fff; font-size:14px; cursor:pointer; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; }
+  tr.busy td { background:var(--busy); }
+  .msg { min-height:18px; font-size:13px; margin-top:8px; color:#b42318; }
+  .ok { color:#067647; }
+  .x { background:none; color:var(--muted); width:auto; margin:0; padding:2px 8px; border:1px solid var(--line); }
+  @media (max-width:800px) { main { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<header><h1>Бронювання переговорних кімнат</h1><span id="ver"></span></header>
+<main>
+  <section class="card">
+    <h2>Нове бронювання</h2>
+    <form id="f">
+      <label>Кімната</label><select name="room" id="room"></select>
+      <label>Тема зустрічі</label><input name="title" required maxlength="120">
+      <label>Організатор</label><input name="organizer" required>
+      <label>Дата</label><input name="date" type="date" id="date" required>
+      <div class="row">
+        <div><label>Початок</label><input name="from" type="time" step="300" value="10:00" required></div>
+        <div><label>Кінець</label><input name="to" type="time" step="300" value="11:00" required></div>
+      </div>
+      <button>Забронювати</button>
+      <div class="msg" id="msg"></div>
+    </form>
+  </section>
+  <section class="card">
+    <h2>Розклад на <span id="day"></span></h2>
+    <table>
+      <thead><tr><th>Кімната</th><th>Час</th><th>Тема</th><th>Організатор</th><th></th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const hm = iso => new Date(iso).toLocaleTimeString('uk-UA', {hour:'2-digit', minute:'2-digit'});
+let rooms = [];
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {headers: {'Content-Type': 'application/json'}, ...opts});
+  const body = res.status === 204 ? null : await res.json();
+  if (!res.ok) throw new Error(body.error + (body.details ? ': ' + body.details.join('; ') : ''));
+  return body;
+}
+
+async function load() {
+  const date = $('date').value;
+  $('day').textContent = new Date(date).toLocaleDateString('uk-UA');
+  rooms = await api('/api/rooms');
+  $('room').innerHTML = rooms.map(r => `<option value="${r.id}">${esc(r.name)} (${r.capacity} місць, ${r.floor} пов.)</option>`).join('');
+  const list = await api('/api/bookings?date=' + date);
+  const name = id => (rooms.find(r => r.id === id) || {name: '#' + id}).name;
+  $('rows').innerHTML = list.length ? list.map(b => `<tr class="busy"><td>${esc(name(b.room_id))}</td>
+    <td>${hm(b.start)}-${hm(b.end)}</td><td>${esc(b.title)}</td><td>${esc(b.organizer)}</td>
+    <td><button class="x" onclick="cancelB(${b.id})">Скасувати</button></td></tr>`).join('')
+    : '<tr><td colspan="5">Бронювань немає</td></tr>';
+}
+
+async function cancelB(id) { await api('/api/bookings/' + id, {method: 'DELETE'}); load(); }
+
+$('f').addEventListener('submit', async e => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const body = {room_id: +f.get('room'), title: f.get('title'), organizer: f.get('organizer'),
+    start: new Date(f.get('date') + 'T' + f.get('from')).toISOString(),
+    end: new Date(f.get('date') + 'T' + f.get('to')).toISOString()};
+  try { await api('/api/bookings', {method: 'POST', body: JSON.stringify(body)}); $('msg').className = 'msg ok'; $('msg').textContent = 'Заброньовано'; }
+  catch (err) { $('msg').className = 'msg'; $('msg').textContent = err.message; }
+  load();
+});
+$('date').value = new URLSearchParams(location.search).get('date') || new Date().toISOString().slice(0, 10);
+$('date').addEventListener('change', load);
+api('/version').then(v => $('ver').textContent = `v${v.version} · ${v.commit} · ${v.environment}`);
+load();
+</script>
+</body>
+</html>

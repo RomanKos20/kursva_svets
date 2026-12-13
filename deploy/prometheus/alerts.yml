@@ -1,0 +1,37 @@
+groups:
+  - name: roombook
+    rules:
+      - alert: RoombookDown
+        expr: up{job="roombook"} == 0
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Сервіс бронювання недоступний понад 15 секунд"
+
+      - alert: RoombookDatabaseDown
+        expr: roombook_db_up == 0
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Сервіс працює, але не має доступу до PostgreSQL"
+
+      - alert: RoombookHighErrorRate
+        expr: |
+          sum(rate(roombook_http_requests_total{code=~"5.."}[2m]))
+            / sum(rate(roombook_http_requests_total[2m])) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Понад 5 % запитів завершуються помилкою сервера"
+
+      - alert: RoombookSlowRequests
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(roombook_http_request_duration_seconds_bucket[5m]))) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "95-й перцентиль часу відповіді перевищує 0,5 с"

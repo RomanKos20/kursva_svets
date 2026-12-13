@@ -1,0 +1,6 @@
+*.exe
+/out/
+coverage.*
+*.tar
+deploy/.env
+deploy/.deployed_tag
