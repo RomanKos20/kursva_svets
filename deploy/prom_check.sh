@@ -18,12 +18,14 @@ for _ in $(seq 1 30); do
     commit=$(q 'roombook_build_info' | jq -r '.data.result[0].metric.commit // ""')
     firing=$(curl -fsS "$PROM/api/v1/alerts" | jq '[.data.alerts[] | select(.labels.alertname=="RoombookDown" and .state=="firing")] | length')
     echo "  up=1 db_up=$db commit=$commit firing(RoombookDown)=$firing"
-    [[ "$db" == "1" && "$firing" == "0" ]] || { echo "  [FAIL] Prometheus check"; exit 1; }
+    # Алерт знімається лише на наступному обчисленні правил після успішного опитування,
+    # тому активний RoombookDown одразу після відновлення - не помилка, а привід зачекати.
+    if [[ "$db" != "1" || "$firing" != "0" ]]; then sleep 2; continue; fi
     if [[ -n "$EXPECTED" && "$commit" != "$EXPECTED" ]]; then echo "  [FAIL] commit $commit != $EXPECTED"; exit 1; fi
     echo "  [PASS] Prometheus confirms the deployment"
     exit 0
   fi
   sleep 2
 done
-echo "  [FAIL] target roombook is not UP in Prometheus"
+echo "  [FAIL] roombook is not UP (or RoombookDown is still firing) in Prometheus"
 exit 1
