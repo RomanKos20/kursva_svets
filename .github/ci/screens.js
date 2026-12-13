@@ -1,5 +1,6 @@
 // Знімки екрана для звіту конвеєра. Grafana і Prometheus - односторінкові застосунки,
 // тому перед знімком чекаємо появи конкретного елемента, а не фіксований час.
+// Помилка знімка не зупиняє конвеєр: це докази для звіту, а не перевірка розгортання.
 // Використання: node screens.js '[["url","file.png","css або text=..."], ...]'
 const { chromium } = require('playwright');
 
@@ -14,7 +15,9 @@ const { chromium } = require('playwright');
   let failed = 0;
   for (const [url, file, selector] of shots) {
     try {
-      await page.goto(url, { waitUntil: 'networkidle', timeout: 60000 });
+      // Prometheus і Grafana постійно опитують сервер, тож 'networkidle' не настає ніколи:
+      // чекаємо події load і появи конкретного елемента.
+      await page.goto(url, { waitUntil: 'load', timeout: 60000 });
       if (selector) await page.waitForSelector(selector, { timeout: 60000 });
       await page.waitForTimeout(3000); // дорендерити графіки
       await page.screenshot({ path: file });
@@ -26,5 +29,5 @@ const { chromium } = require('playwright');
     }
   }
   await browser.close();
-  process.exit(failed ? 1 : 0);
+  if (failed) console.log(`::warning::${failed} screenshot(s) failed`);
 })();
