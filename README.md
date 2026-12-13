@@ -90,3 +90,7 @@ go test ./...                                   # модульні тести
 DATABASE_URL=postgres://... go test -tags integration ./internal/booking/
 go run ./cmd/roombook                           # без DATABASE_URL - сховище в пам'яті
 ```
+
+## Пояснювальна записка
+
+Курсова робота «Розгортання інформаційної системи створеної засобами Golang з використанням інструменту Docker» (Швець Мирослав, РІ-41): [docs/Kursova_RIS_Shvets_Myroslav.docx](docs/Kursova_RIS_Shvets_Myroslav.docx) ([PDF](docs/Kursova_RIS_Shvets_Myroslav.pdf)).
