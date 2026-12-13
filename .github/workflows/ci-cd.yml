@@ -234,9 +234,7 @@ jobs:
           done
           echo "alert=$state after $(( $(date +%s) - t0 )) s" | tee alert.txt
           mkdir -p shots
-          docker run --rm --network host -v "$PWD/shots:/shots" mcr.microsoft.com/playwright:v1.49.1-noble \
-            npx -y playwright@1.49.1 screenshot --viewport-size=1400,700 --wait-for-timeout=4000 \
-            "http://127.0.0.1:9090/alerts" /shots/prometheus-alerts.png
+          ../.github/ci/shoot.sh '[["http://127.0.0.1:9090/alerts?search=Roombook","/shots/prometheus-alerts.png","text=RoombookDown"]]'
           docker compose start app
           ./prom_check.sh
       - name: traffic for dashboards
@@ -250,10 +248,7 @@ jobs:
       - name: screenshots (Grafana, web UI)
         run: |
           day=$(date -u -d tomorrow +%F)
-          shot() { docker run --rm --network host -v "$PWD/shots:/shots" mcr.microsoft.com/playwright:v1.49.1-noble \
-            npx -y playwright@1.49.1 screenshot --timezone=Europe/Kyiv --viewport-size=1600,900 --wait-for-timeout=8000 "$1" "/shots/$2"; }
-          shot "http://127.0.0.1:3000/d/roombook/?orgId=1&kiosk&theme=light&from=now-10m&to=now" grafana.png
-          shot "http://127.0.0.1:8080/?date=$day" web-ui.png
+          ../.github/ci/shoot.sh "[[\"http://127.0.0.1:3000/d/roombook/?orgId=1&kiosk&theme=light&from=now-10m&to=now\",\"/shots/grafana.png\",\".react-grid-item canvas, .react-grid-item svg\"],[\"http://127.0.0.1:8080/?date=$day\",\"/shots/web-ui.png\",\"#rows tr\"]]"
       - name: summary
         if: always()
         run: |
